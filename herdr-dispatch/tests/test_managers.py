@@ -425,16 +425,194 @@ class SessionOutdatedTest(unittest.TestCase):
             self.assertEqual(sm.check_health(st, idle, pmap), [])
 
 
-
 class ManagerCliTest(unittest.TestCase):
     """manager 自身の再起動の手順は manager_cli を使い、子セッション用の launch.cli（ラッパー）を使わない。"""
 
     def test_restart_hint_uses_manager_cli(self):
-        sm.CFG = rm.CFG = make_cfg({"launch": {"cli": "claude-dev"}})
+        rm.CFG = make_cfg({"launch": {"cli": "claude-dev"}})
         self.assertEqual(rm.manager_restart_hint("sid-1"), "/exit → claude --resume sid-1")
-        self.assertEqual(sm.manager_restart_hint("sid-1"), "/exit → claude --resume sid-1")
         rm.CFG = make_cfg({"launch": {"cli": "claude-dev"}, "review_manager": {"manager_cli": "claude-x"}})
         self.assertEqual(rm.manager_restart_hint("sid-1"), "/exit → claude-x --resume sid-1")
+
+
+MANAGER_SID = "sid-manager-1"
+
+
+class RestartManagerTest(unittest.TestCase):
+    """manager 自身の再起動。manager は素の claude で立ち上げ直し、子セッションの launch / health は使わない。"""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        sm.CFG = rm.CFG = make_cfg({"launch": {"cli": "claude-dev", "template": "wrap {cwd} {cli} {args}"},
+                                    "health": {"require_env": ["GOOGLE_APPLICATION_CREDENTIALS"]}})
+        self.args = types.SimpleNamespace(state_dir=self.dir.name, force=False, dry_run=False)
+        self.patches = [
+            mock.patch.dict(os.environ, {"HERDR_ENV": "1", "HERDR_PANE_ID": "pM"}),
+            mock.patch("time.sleep", lambda s: None),
+            mock.patch.object(sm, "load_rows", lambda args, exclude_title=True: [
+                {"session_id": MANAGER_SID, "launch_cwd": "/repo", "permission_mode": "auto"}]),
+            mock.patch.object(herdr, "agent_get", lambda target: {"name": "session-manager"}),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.dir.cleanup()
+
+    def run_cmd(self, f, args, live):
+        out = io.StringIO()
+        with mock.patch.object(herdr, "live_sessions", lambda: live), contextlib.redirect_stdout(out):
+            f(args)
+        return out.getvalue().strip()
+
+    def test_commands_use_manager_cli(self):
+        self.assertTrue(sm.restart_manager_command("sid-1").endswith("sm.py restart-manager"))
+        self.assertEqual(sm.manager_resume_command("/repo", MANAGER_SID, "auto"),
+                         f"cd /repo && claude --resume {MANAGER_SID} --permission-mode auto "
+                         "'/herdr-dispatch:session-manager restart'")
+
+    def test_blockers(self):
+        st = {"assignments": {
+            "s-start": {"phase": "starting", "pane": "p1", "kind": "review"},
+            "s-work": {"phase": "sent", "pane": "p2", "kind": "review"},
+            "s-idle": {"phase": "sent", "pane": "p3", "kind": "review"},
+        }}
+        live = {"s-work": {"agent_status": "working"}, "s-idle": {"agent_status": "idle"}}
+        got = sm.restart_blockers(st, live, "pM", MANAGER_SID)
+        self.assertEqual([(w.split(":")[0], forcible) for w, forcible in got],
+                         [("restore / start が動いている", True), ("割り当て中のセッションが working", True)])
+        self.assertEqual(sm.restart_blockers({"assignments": {}}, {}, "pM", None),
+                         [("manager のペインかセッション ID を Herdr から引けない", False)])
+        st = {"assignments": {}, "restart": {"phase": "exiting", "hold_until": sm.time.time() + 60, "worker_pid": 1}}
+        with mock.patch.object(sm.supervisor, "pid_alive", lambda pid: True):
+            self.assertEqual(sm.restart_blockers(st, {}, "pM", MANAGER_SID), [("再起動が進行中（exiting）", False)])
+
+    def test_blocked_then_forced(self):
+        with sm.store(self.args).txn() as st:
+            st["assignments"]["s-work"] = {"phase": "sent", "pane": "p2", "kind": "review"}
+        live = {MANAGER_SID: {"pane_id": "pM", "agent_status": "working"},
+                "s-work": {"pane_id": "p2", "agent_status": "working"}}
+        popen = mock.MagicMock(return_value=types.SimpleNamespace(pid=4242))
+        with mock.patch.object(sm.subprocess, "Popen", popen):
+            out = self.run_cmd(sm.cmd_restart_manager, self.args, live)
+            self.assertTrue(out.startswith("RESTART_BLOCKED"), out)
+            popen.assert_not_called()
+            self.args.force = True
+            out = self.run_cmd(sm.cmd_restart_manager, self.args, live)
+        self.assertTrue(out.startswith("RESTARTING pane=pM"), out)
+        argv, kw = popen.call_args
+        self.assertEqual(argv[0][-2], "restart-worker")
+        self.assertTrue(kw["start_new_session"])
+        r = sm.store(self.args).load()["restart"]
+        self.assertEqual((r["phase"], r["worker_pid"], r["session"], r["name"]),
+                         ("pending", 4242, MANAGER_SID, "session-manager"))
+        self.assertIn("claude --resume", r["command"])
+        self.assertNotIn("claude-dev", r["command"])
+
+    def test_watch_and_launch_stop_while_restarting(self):
+        with sm.store(self.args).txn() as st:
+            st["restart"] = {"id": "r1", "phase": "pending", "hold_until": sm.time.time() + 600,
+                             "worker_pid": os.getpid()}
+        args = types.SimpleNamespace(state_dir=self.dir.name, once=False, reset=False, interval=300, slot_interval=0,
+                                     health_interval=60, exit_on_event=True, max_watch_errors=3)
+        with mock.patch.object(sm.util, "run", lambda *a, **k: types.SimpleNamespace(stdout="me\n")), \
+                mock.patch.object(sm.supervisor, "install_sigterm"), mock.patch.object(sm, "poll", lambda *a: []):
+            self.assertEqual(self.run_cmd(sm.cmd_watch, args, {}), "STOPPED reason=restart")
+        out = io.StringIO()
+        meta = {"key": "start:t", "kind": "start", "pr": None, "title": "t", "mode": "auto"}
+        with contextlib.redirect_stdout(out):
+            self.assertIsNone(sm.reserve_pane(types.SimpleNamespace(state_dir=self.dir.name, pane="auto"),
+                                              SID, meta, "依頼", 60))
+        self.assertTrue(out.getvalue().startswith("RESTARTING queued="), out.getvalue())
+        st = sm.store(self.args).load()
+        self.assertEqual([q["reason"] for q in st["queue"]], ["restart"])
+        self.assertNotIn(SID, st["assignments"])
+
+
+class FakeManagerPane:
+    """restart-worker が見る manager のペイン。/exit でシェルに戻り、pane run で同じセッションが起き直す。"""
+
+    def __init__(self, typed=""):
+        self.typed = typed
+        self.state = "agent"
+        self.prompts = []
+        self.runs = []
+        self.renamed = []
+
+    def agent_get(self, target):
+        return {"agent_session": {"value": MANAGER_SID}, "agent_status": "idle", "state_change_seq": 7}
+
+    def call(self, *args, timeout=60):
+        if args[:2] == ("agent", "prompt"):
+            self.prompts.append(args[3])
+            if args[3] == "/exit":
+                self.state = "shell"
+            return True, {}
+        if args[:2] == ("pane", "run"):
+            self.runs.append(args[3])
+            self.state = "resumed"
+            return True, {}
+        if args[:2] == ("pane", "get"):
+            if self.state == "resumed":
+                return True, {"pane": {"agent": "claude", "agent_session": {"value": MANAGER_SID}}}
+            return True, {"pane": {"agent": "claude" if self.state == "agent" else None}}
+        if args[:2] == ("agent", "rename"):
+            self.renamed.append(args[3])
+            return True, {}
+        return True, {}
+
+    def at_prompt(self, pane, regex):
+        return self.state == "shell", "%"
+
+    def input_box(self, pane):
+        return self.typed, False
+
+
+class RestartWorkerTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        sm.CFG = make_cfg()
+        self.args = types.SimpleNamespace(state_dir=self.dir.name, id="r1")
+        with sm.store(self.args).txn() as st:
+            st["restart"] = {"id": "r1", "phase": "pending", "pane": "pM", "session": MANAGER_SID,
+                             "name": "session-manager", "command": "cd /repo && claude --resume x",
+                             "hold_until": sm.time.time() + 600, "worker_pid": os.getpid()}
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def run_worker(self, pane):
+        out = io.StringIO()
+        with mock.patch.object(herdr, "call", pane.call), mock.patch.object(herdr, "agent_get", pane.agent_get), \
+                mock.patch("hdlib.screen.at_prompt", pane.at_prompt), \
+                mock.patch("hdlib.screen.input_box", pane.input_box), \
+                mock.patch.object(sm.supervisor, "pid_alive", lambda pid: False), \
+                mock.patch("time.sleep", lambda s: None), contextlib.redirect_stdout(out):
+            sm.cmd_restart_worker(self.args)
+        return sm.store(self.args).load()["restart"], out.getvalue()
+
+    def test_exit_then_resume_same_session(self):
+        pane = FakeManagerPane()
+        r, log = self.run_worker(pane)
+        self.assertEqual(r["phase"], "done", log)
+        self.assertEqual(pane.prompts, ["/exit"])
+        self.assertEqual(pane.runs, ["cd /repo && claude --resume x"])
+        self.assertEqual(pane.renamed, ["session-manager"])
+
+    def test_typed_input_aborts_without_exit(self):
+        pane = FakeManagerPane(typed="打ちかけ")
+        r, _ = self.run_worker(pane)
+        self.assertEqual(r["phase"], "aborted")
+        # /exit も中止の知らせも、ユーザーの打ちかけにつながるので送らない
+        self.assertEqual((pane.prompts, pane.runs), ([], []))
+
+    def test_other_record_is_left_alone(self):
+        self.args.id = "r0"
+        pane = FakeManagerPane()
+        r, _ = self.run_worker(pane)
+        self.assertEqual((r["phase"], pane.prompts), ("pending", []))
 
 
 if __name__ == "__main__":

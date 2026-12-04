@@ -45,7 +45,8 @@ BUILTIN = {
     "health": {"require_env": [], "check_mode": True, "check_version": True},
     "shell": {"prompt_regex": r"[%$#❯]\s*$"},
     "session_manager": {
-        # manager 自身の起動コマンド。launch / health は manager が起こすセッション用で、manager は認証情報を使わない
+        # manager 自身の起動コマンド。launch / health は manager が起こすセッション用で、manager は認証情報を使わない。
+        # 無人の再起動（restart-manager）でラッパーの承認（パスワードマネージャーなど）を待たないため、素の claude を既定にする
         "manager_cli": "claude",
         "notes": None,
         "days": 21,
