@@ -88,13 +88,12 @@ def self_version(pmap, installed, live=None):
 
 
 def restart_hint(cli, sid):
+    """ユーザーが手で打つ再起動の手順。"""
     return f"/exit → {cli} --resume {sid or '<session id>'}"
 
 
-def self_outdated_events(st, pmap, installed, cli, live=None):
-    """manager 自身の古い版を、版の組ごとに 1 回だけ知らせる。
-    manager は自分を立ち上げ直さない。/exit から --resume で戻るまでの間は監視を張り直す者がいないので、
-    途中で止まると誰も気づけない。手順を添えてユーザーに任せる。"""
+def self_outdated_events(st, pmap, installed, restart, live=None):
+    """manager 自身の古い版を、版の組ごとに 1 回だけ知らせる。restart は session id を受けて再起動の手順を返す。"""
     v = self_version(pmap, installed, live)
     if not v:
         st.pop("self_outdated", None)
@@ -104,12 +103,12 @@ def self_outdated_events(st, pmap, installed, cli, live=None):
         return []
     st["self_outdated"] = key
     return [f"MANAGER_OUTDATED running={v[0]} installed={v[1]} "
-            f"restart={json.dumps(restart_hint(cli, v[2]), ensure_ascii=False)}"]
+            f"restart={json.dumps(restart(v[2]), ensure_ascii=False)}"]
 
 
-def self_version_line(pmap, installed, cli, live=None):
+def self_version_line(pmap, installed, restart, live=None):
     v = self_version(pmap, installed, live)
     if not v:
         return None
     return (f"⚠ manager 自身が古い版: {v[0]} で動いている（インストール済みは {v[1]}）。"
-            f"手の空いたときに {restart_hint(cli, v[2])}")
+            f"手の空いたときに {restart(v[2])}")

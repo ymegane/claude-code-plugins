@@ -19,6 +19,7 @@ argument-hint: "[監視間隔の秒数（既定 300）]"
 - **`sm.py` は Claude Code の sandbox の外で実行する**（Bash の `dangerouslyDisableSandbox: true`）。sandbox の中では herdr の socket が Operation not permitted になり、どのペインでどのセッションが動いているかが分からない。そのとき `find` / `restore` / `start` は「Herdr に届かない」と出して止まり、`status` は状態を「不明」と出し、watch は `WATCH_ERROR herdr_unreachable` を出す
 - 作業ディレクトリは対象リポジトリのメインチェックアウト
 - 最初に `sm.py info` を実行し、起動コマンド（`launch`）と `notes` を確かめる。**`notes` があれば Read し、このファイルより優先して従う**
+- `launch` と `health` は manager が起こすセッション用。manager 自身は `manager_cli`（既定は素の `claude`）で起動する
 - 対象は対話セッション（transcript の entrypoint が設定の `entrypoints`）だけ。review-manager の review session と設定の `exclude_title` に当たるセッションは `sm.py` が除く
 
 ## 起動手順

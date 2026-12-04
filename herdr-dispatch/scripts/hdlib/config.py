@@ -45,6 +45,8 @@ BUILTIN = {
     "health": {"require_env": [], "check_mode": True, "check_version": True},
     "shell": {"prompt_regex": r"[%$#❯]\s*$"},
     "session_manager": {
+        # manager 自身の起動コマンド。launch / health は manager が起こすセッション用で、manager は認証情報を使わない
+        "manager_cli": "claude",
         "notes": None,
         "days": 21,
         "entrypoints": ["cli", "claude-desktop"],
@@ -59,6 +61,7 @@ BUILTIN = {
         "requests": {"review": SM_REVIEW, "resume": SM_RESUME, "start": SM_START},
     },
     "review_manager": {
+        "manager_cli": "claude",
         "notes": None,
         "slots": {"label": "review-slot-{k}", "name": "review-{k}", "title": "review session {k}", "count": 2},
         "targets": {"source": "builtin", "list_cmd": None, "pr_cmd": None},

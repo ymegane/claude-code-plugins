@@ -235,18 +235,19 @@ class SandboxTest(unittest.TestCase):
         pmap = {"pC": {"version": "2.1.318"}}
         live = {"sid-1": {"pane_id": "pC"}, "sid-2": {"pane_id": "pG"}}
         st = {}
+        hint = lambda sid: supervisor.restart_hint("claude", sid)  # noqa: E731
         with mock.patch.dict(os.environ, {"HERDR_PANE_ID": "pC"}):
-            self.assertEqual(supervisor.self_outdated_events(st, pmap, "2.1.319", "claude-dev", live),
+            self.assertEqual(supervisor.self_outdated_events(st, pmap, "2.1.319", hint, live),
                              ['MANAGER_OUTDATED running=2.1.318 installed=2.1.319 '
-                              'restart="/exit → claude-dev --resume sid-1"'])
-            self.assertEqual(supervisor.self_outdated_events(st, pmap, "2.1.319", "claude-dev", live), [])
+                              'restart="/exit → claude --resume sid-1"'])
+            self.assertEqual(supervisor.self_outdated_events(st, pmap, "2.1.319", hint, live), [])
             # 揃ったら記録を消し、次の更新でまた知らせる
             self.assertEqual(supervisor.self_outdated_events(st, {"pC": {"version": "2.1.319"}}, "2.1.319",
-                                                             "claude-dev", live), [])
+                                                             hint, live), [])
             self.assertNotIn("self_outdated", st)
         with mock.patch.dict(os.environ):
             os.environ.pop("HERDR_PANE_ID", None)
-            self.assertEqual(supervisor.self_outdated_events({}, pmap, "2.1.319", "claude-dev", live), [])
+            self.assertEqual(supervisor.self_outdated_events({}, pmap, "2.1.319", hint, live), [])
 
 
 class TruncatedOutputTest(unittest.TestCase):

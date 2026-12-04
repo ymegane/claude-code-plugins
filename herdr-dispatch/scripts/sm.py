@@ -292,6 +292,7 @@ def cmd_info(args):
     print(json.dumps({
         "config": CFG.path, "config_found": os.path.exists(CFG.path), "repo": CFG.slug, "repo_configured": CFG.matched,
         "state_dir": args.state_dir, "notes": CFG.path_of(CFG.get("session_manager", "notes")),
+        "manager_cli": CFG.get("session_manager", "manager_cli"),
         "launch": lc, "health": CFG.health("session_manager"), "exclude_title": exclude_title_regex(),
     }, ensure_ascii=False, indent=1))
 
@@ -812,6 +813,10 @@ def check_version_enabled():
     return CFG.health("session_manager").get("check_version", True)
 
 
+def manager_restart_hint(sid):
+    return supervisor.restart_hint(CFG.get("session_manager", "manager_cli"), sid)
+
+
 def check_health(st, live, pmap=None):
     """restore / start で起こしたセッションの劣化（Herdr の再起動で素の claude --resume になった など）と古い版。"""
     events = []
@@ -915,7 +920,7 @@ def cmd_watch(args):
                         events += check_queue(st)
                         if check_version_enabled():
                             events += supervisor.self_outdated_events(
-                                st, pmap, procs.installed_claude_version(), CFG.launch("session_manager")["cli"], live)
+                                st, pmap, procs.installed_claude_version(), manager_restart_hint, live)
         if time.time() >= next_poll:
             next_poll = time.time() + max(args.interval, 60)
             items = poll(args, me)
@@ -952,7 +957,7 @@ def cmd_status(args):
     pmap = installed = None
     if check_version_enabled() and not herdr_error:
         pmap, installed = procs.claude_procs_by_pane(), procs.installed_claude_version()
-        line = supervisor.self_version_line(pmap, installed, CFG.launch("session_manager")["cli"], live)
+        line = supervisor.self_version_line(pmap, installed, manager_restart_hint, live)
         if line:
             print(line)
     if herdr_error:

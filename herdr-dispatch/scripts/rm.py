@@ -99,6 +99,10 @@ def check_version_enabled():
     return CFG.health("review_manager").get("check_version", True)
 
 
+def manager_restart_hint(sid):
+    return supervisor.restart_hint(CFG.get("review_manager", "manager_cli"), sid)
+
+
 def slot_version_gap(slot, pmap, installed):
     if not slot["agent"] or not check_version_enabled():
         return None
@@ -242,6 +246,7 @@ def cmd_info(args):
     print(json.dumps({
         "config": CFG.path, "config_found": os.path.exists(CFG.path), "repo": CFG.slug, "repo_configured": CFG.matched,
         "state_dir": args.state_dir, "notes": CFG.path_of(rmcfg("notes")),
+        "manager_cli": rmcfg("manager_cli"),
         "launch": CFG.launch("review_manager"), "health": CFG.health("review_manager"),
         "slots": rmcfg("slots"), "targets": rmcfg("targets"), "lock": lock_cfg(),
         "kinds": {k: v.get("command") for k, v in kinds().items()}, "dependabot": rmcfg("dependabot"),
@@ -272,7 +277,7 @@ def cmd_status(args):
     print(f"review-manager 状況（{local_hm(iso())}・{CFG.slug}）")
     print(supervisor.status_line(st))
     if check_version_enabled() and not herdr_error:
-        line = supervisor.self_version_line(pmap, installed, CFG.launch("review_manager")["cli"])
+        line = supervisor.self_version_line(pmap, installed, manager_restart_hint)
         if line:
             print(line)
     if lock_cfg():
@@ -787,7 +792,7 @@ def cmd_watch(args):
                 events += check_slots(st, do_health, pmap)
                 if do_health and check_version_enabled():
                     events += supervisor.self_outdated_events(st, pmap, procs.installed_claude_version(),
-                                                              CFG.launch("review_manager")["cli"])
+                                                              manager_restart_hint)
                 herdr_errors = 0
             except herdr.Unreachable as e:
                 unreachable = e

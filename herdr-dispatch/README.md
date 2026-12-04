@@ -44,7 +44,9 @@ claude plugin install herdr-dispatch@ymegane-plugins
 
 起動は `herdr pane run` でペインの対話シェルへコマンドを打ち込む。そのため、認証情報を環境に足してから claude を起動するラッパーを `cli` に書ける。Herdr の再起動やセッションの復元は素の `claude --resume` で起こすので、ラッパーが足した環境は消える。`health.require_env` にその環境変数の名前を書くと、消えたセッションを劣化として知らせる。
 
-`health.check_version`（既定 true）は Claude Code の版を見る。動いているプロセスの実行ファイル（`lsof` の txt）の `versions/<版>` と、PATH の `claude` の symlink の先を比べる。違えば、review-manager は空いた枠を `SLOT_OUTDATED` で、session-manager は起こしたセッションのうち idle / done のものを `OUTDATED` で、どちらも manager 自身を `MANAGER_OUTDATED` で知らせる。manager 自身は自分を立ち上げ直さず、`/exit` から `--resume` までの手順をユーザーへ渡す。ネイティブ版の配置（`~/.local/share/claude/versions/<版>`）でないと版を読めず、何も知らせない。
+`launch` と `health` は manager が起こすセッション（review session、復元・起動したセッション）の設定で、manager 自身には使わない。manager 自身の起動コマンドは `session_manager.manager_cli` / `review_manager.manager_cli`（既定 `claude`）で、manager はこれで起動する。manager は認証情報を使わないので、ラッパーを通さない。
+
+`health.check_version`（既定 true）は Claude Code の版を見る。動いているプロセスの実行ファイル（`lsof` の txt）の `versions/<版>` と、PATH の `claude` の symlink の先を比べる。違えば、review-manager は空いた枠を `SLOT_OUTDATED` で、session-manager は起こしたセッションのうち idle / done のものを `OUTDATED` で、どちらも manager 自身を `MANAGER_OUTDATED` で知らせる。manager 自身は自分を立ち上げ直さず、`/exit` から `<manager_cli> --resume` までの手順をユーザーへ渡す。ネイティブ版の配置（`~/.local/share/claude/versions/<版>`）でないと版を読めず、何も知らせない。
 
 ### 依頼文
 

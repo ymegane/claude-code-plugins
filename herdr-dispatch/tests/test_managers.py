@@ -425,5 +425,17 @@ class SessionOutdatedTest(unittest.TestCase):
             self.assertEqual(sm.check_health(st, idle, pmap), [])
 
 
+
+class ManagerCliTest(unittest.TestCase):
+    """manager 自身の再起動の手順は manager_cli を使い、子セッション用の launch.cli（ラッパー）を使わない。"""
+
+    def test_restart_hint_uses_manager_cli(self):
+        sm.CFG = rm.CFG = make_cfg({"launch": {"cli": "claude-dev"}})
+        self.assertEqual(rm.manager_restart_hint("sid-1"), "/exit → claude --resume sid-1")
+        self.assertEqual(sm.manager_restart_hint("sid-1"), "/exit → claude --resume sid-1")
+        rm.CFG = make_cfg({"launch": {"cli": "claude-dev"}, "review_manager": {"manager_cli": "claude-x"}})
+        self.assertEqual(rm.manager_restart_hint("sid-1"), "/exit → claude-x --resume sid-1")
+
+
 if __name__ == "__main__":
     unittest.main()
