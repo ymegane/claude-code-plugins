@@ -14,11 +14,12 @@ import uuid
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from hdlib import config as cfgmod  # noqa: E402
-from hdlib import gh, herdr, launch, procs, screen, state, supervisor, util  # noqa: E402
-from hdlib.util import ago, die, iso, local_hm, one_line  # noqa: E402
+from hdlib import gh, herdr, launch, manager_restart, procs, screen, state, supervisor, util  # noqa: E402
+from hdlib.util import ago, die, emit, iso, local_hm, one_line  # noqa: E402
 from sources import gh_review_requests as builtin_source  # noqa: E402
 
 MANAGER = "review-manager"
+SKILL_NAME = "review-manager"
 CFG = None
 VIEWER = None
 
@@ -99,8 +100,35 @@ def check_version_enabled():
     return CFG.health("review_manager").get("check_version", True)
 
 
-def manager_restart_hint(sid):
-    return supervisor.restart_hint(CFG.get("review_manager", "manager_cli"), sid)
+def manager_restart_command(_sid=None):
+    return manager_restart.restart_command(__file__)
+
+
+def manager_resume_command(cwd, sid, mode):
+    return manager_restart.resume_command(rmcfg("manager_cli"), SKILL_NAME, cwd, sid, mode)
+
+
+def restart_blockers(st, live, pane, sid):
+    """(理由, --force で越えられるか) の一覧。残す指定の枠はユーザーが直接やり取りしているので数えない。"""
+    out = manager_restart.common_blockers(st, pane, sid)
+    h = st.get("handoff")
+    if h and supervisor.pid_alive(h.get("pid")):
+        out.append((f"handoff が動いている: {slot_name(h['slot'])} #{h['pr']}", True))
+    status_by_k = {s["k"]: s["status"] for s in discover_slots()}
+    for k, a in st["assignments"].items():
+        if k not in st["kept"] and status_by_k.get(k) == "working":
+            out.append((f"割り当て中の枠が working: {slot_name(k)} #{a['pr']}", True))
+    return out
+
+
+def refuse_while_restarting(st, what, pr=None, kind=None):
+    """manager の再起動中は枠へ依頼を送らない。送ると、manager が /exit した後に割り当てが記録されないまま残る。
+    pr があれば、再起動から戻った manager が出し直せるよう待ち行列へ積む。"""
+    if not manager_restart.is_active(st):
+        return False
+    queued = state.enqueue(st, f"pr:{pr}", pr=pr, kind=kind or "review", note="manager の再起動中") if pr else None
+    emit("RESTARTING", refused=what, queued=queued)
+    return True
 
 
 def slot_version_gap(slot, pmap, installed):
@@ -271,13 +299,16 @@ def cmd_status(args):
     title, extra = status_extra_lines()
     if args.json:
         print(json.dumps({"slots": None if herdr_error else rows, "herdr_error": herdr_error, "lock": lk,
-                          "queue": st["queue"], "asks": st["asks"], "supervisor": st["supervisor"], "extra": extra},
+                          "queue": st["queue"], "asks": st["asks"], "supervisor": st["supervisor"],
+                          "restart": st.get("restart"), "extra": extra},
                          ensure_ascii=False, indent=1, default=str))
         return
     print(f"review-manager 状況（{local_hm(iso())}・{CFG.slug}）")
     print(supervisor.status_line(st))
+    if st.get("restart"):
+        print(manager_restart.status_line(st["restart"]))
     if check_version_enabled() and not herdr_error:
-        line = supervisor.self_version_line(pmap, installed, manager_restart_hint)
+        line = supervisor.self_version_line(pmap, installed, manager_restart_command)
         if line:
             print(line)
     if lock_cfg():
@@ -457,6 +488,19 @@ def cmd_handoff(args):
     if args.dry_run:
         print(build_prompt(n, kind, st.get("lock_started_at") or "<取得する started_at>", report, head, args.note))
         return
+    with store(args).txn() as stx:
+        if refuse_while_restarting(stx, f"handoff #{n}", n, kind):
+            return
+        stx["handoff"] = {"slot": k, "pr": n, "pid": os.getpid(), "at": iso()}
+    try:
+        deliver_handoff(args, s, k, n, kind, head, report)
+    finally:
+        with store(args).txn() as stx:
+            stx.pop("handoff", None)
+
+
+def deliver_handoff(args, s, k, n, kind, head, report):
+    name = slot_name(k)
     started_at = None
     if needs_lock(kind):
         with store(args).txn() as stx:
@@ -606,6 +650,8 @@ def launch_in_slot(s, resume, timeout):
 
 
 def cmd_restart(args):
+    if refuse_while_restarting(store(args).load(), f"restart {args.k}"):
+        return
     s = slot_by_k(args.k) or die(f"枠 {args.k} が無い")
     sid = s["session"]
     if s["agent"]:
@@ -626,7 +672,22 @@ def cmd_restart(args):
     launch_in_slot(s, sid, args.timeout)
 
 
+def cmd_restart_manager(args):
+    def build_command(pane, sid):
+        mode = screen.footer_mode(screen.read(pane)) if pane else None
+        return manager_resume_command(CFG.repo_root, sid or "<session id>", mode)
+
+    manager_restart.request(store(args), args.state_dir, __file__, CFG.repo_root, restart_blockers, build_command,
+                            args.force, args.dry_run)
+
+
+def cmd_restart_worker(args):
+    manager_restart.run_worker(store(args), args.id, CFG.get("shell", "prompt_regex"), "rm.py status")
+
+
 def cmd_start(args):
+    if refuse_while_restarting(store(args).load(), f"start {args.k}"):
+        return
     s = slot_by_k(args.k) or die(f"枠 {args.k} が無い")
     if s["agent"]:
         die(f"{slot_name(s['k'])} には claude が動いている（restart を使う）")
@@ -786,13 +847,16 @@ def cmd_watch(args):
         pmap = procs.claude_procs_by_pane() if do_health else None
         unreachable = None
         with s.txn() as st:
+            if manager_restart.is_active(st):
+                emit("STOPPED", reason="restart")
+                return
             if not supervisor.beat(st):
                 return
             try:
                 events += check_slots(st, do_health, pmap)
                 if do_health and check_version_enabled():
                     events += supervisor.self_outdated_events(st, pmap, procs.installed_claude_version(),
-                                                              manager_restart_hint)
+                                                              manager_restart_command)
                 herdr_errors = 0
             except herdr.Unreachable as e:
                 unreachable = e
@@ -920,6 +984,15 @@ def main():
     p.add_argument("--force", action="store_true")
     p.add_argument("--timeout", type=int)
     p.set_defaults(f=cmd_restart)
+    p = sub.add_parser("restart-manager",
+                       help="manager 自身を /exit して --resume で立ち上げ直す。切り離した restart-worker が行い、"
+                            "このコマンドはすぐ RESTARTING を返す。manager はその直後にターンを終える")
+    p.add_argument("--force", action="store_true", help="working の枠や動いている handoff があっても進める（ユーザーが明示したときだけ）")
+    p.add_argument("--dry-run", action="store_true", help="復帰コマンドと止める理由を出すだけで何もしない")
+    p.set_defaults(f=cmd_restart_manager)
+    p = sub.add_parser("restart-worker", help="restart-manager が起動する内部用。直接は実行しない")
+    p.add_argument("id")
+    p.set_defaults(f=cmd_restart_worker)
     p = sub.add_parser("start", help="シェルだけの枠で claude を新しく起動する")
     p.add_argument("k")
     p.add_argument("--timeout", type=int)

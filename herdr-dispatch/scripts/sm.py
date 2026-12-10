@@ -18,7 +18,7 @@ import uuid
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from hdlib import config as cfgmod  # noqa: E402
-from hdlib import herdr, launch, procs, screen, state, supervisor, util  # noqa: E402
+from hdlib import herdr, launch, manager_restart, procs, screen, state, supervisor, util  # noqa: E402
 from hdlib.util import emit, iso, local_hm, ago, one_line, parse_ts  # noqa: E402
 
 MANAGER = "session-manager"
@@ -41,15 +41,6 @@ LAUNCHED_KEEP_DAYS = 14
 GONE_AFTER_MISSES = 3
 
 SKILL_NAME = "session-manager"
-RESTART_ARG = "restart"
-# /exit を送り終えるまで watch を止めておく段階。止めずにいると、manager が読む前に終わるイベントを既出にして失う
-RESTART_HOLD_PHASES = ("pending", "exiting")
-RESTART_WATCH_STOP_SEC = 180
-RESTART_IDLE_SEC = 600
-RESTART_IDLE_POLL_SEC = 5
-# /exit が作業中に届くと、ターンが終わるまで待ってから終わる
-RESTART_EXIT_SEC = 300
-RESTART_RESUME_SEC = 180
 
 CFG = None
 
@@ -955,40 +946,21 @@ def cmd_watch(args):
 
 # ---------------------------------------------------------------- restart-manager
 
-def plugin_name():
-    try:
-        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".claude-plugin", "plugin.json"),
-                  encoding="utf-8") as f:
-            return json.load(f)["name"]
-    except (OSError, ValueError, KeyError):
-        return "herdr-dispatch"
-
-
 def restart_manager_command(_sid=None):
-    """MANAGER_OUTDATED の restart= に載せる、manager が自分で実行する再起動のコマンド。"""
-    return f"python3 {shlex.quote(os.path.abspath(__file__))} restart-manager"
+    return manager_restart.restart_command(__file__)
 
 
 def manager_resume_command(cwd, sid, mode):
-    args = launch.claude_args(resume=sid, permission_mode=mode) + [f"/{plugin_name()}:{SKILL_NAME} {RESTART_ARG}"]
-    # launch.template は manager が起こすセッションの形で、ラッパー向けの細工を含みうるので使わない
-    return launch.build_command({"template": "cd {cwd} && {cli} {args}",
-                                 "cli": CFG.get("session_manager", "manager_cli")}, cwd, args)
+    return manager_restart.resume_command(CFG.get("session_manager", "manager_cli"), SKILL_NAME, cwd, sid, mode)
 
 
 def restart_active(st):
-    r = st.get("restart") or {}
-    return (r.get("phase") in RESTART_HOLD_PHASES and time.time() < r.get("hold_until", 0)
-            and supervisor.pid_alive(r.get("worker_pid")))
+    return manager_restart.is_active(st)
 
 
 def restart_blockers(st, live, pane, sid):
     """(理由, --force で越えられるか) の一覧。"""
-    out = []
-    if not pane or not sid:
-        out.append(("manager のペインかセッション ID を Herdr から引けない", False))
-    if restart_active(st):
-        out.append((f"再起動が進行中（{st['restart']['phase']}）", False))
+    out = manager_restart.common_blockers(st, pane, sid)
     for s, a in st["assignments"].items():
         if a.get("phase") in ("starting", "launching"):
             out.append((f"restore / start が動いている: {assignment_label(s, a)}", True))
@@ -997,145 +969,19 @@ def restart_blockers(st, live, pane, sid):
     return out
 
 
-def restart_status_line(r):
-    detail = f"・{r['detail']}" if r.get("detail") else ""
-    return (f"manager の再起動: {r.get('phase')}（{local_hm(r.get('at'))}・{ago(r.get('at'))}{detail}）"
-            f"  ログ {r.get('log')}")
-
-
 def cmd_restart_manager(args):
-    live = herdr.live_sessions()
-    pane = os.environ.get("HERDR_PANE_ID")
-    sid = next((s for s, v in live.items() if v.get("pane_id") == pane), None) if pane else None
-    row = next((r for r in load_rows(args, exclude_title=False) if r["session_id"] == sid), None) if sid else None
-    cwd = (row or {}).get("launch_cwd") or CFG.repo_root
-    mode = (row or {}).get("permission_mode") or (screen.footer_mode(screen.read(pane)) if pane else None)
-    command = manager_resume_command(cwd, sid or "<session id>", mode)
-    log_path = os.path.join(args.state_dir, "restart.log")
-    s = store(args)
-    with s.txn() as st:
-        blockers = restart_blockers(st, live, pane, sid)
-        blocking = [w for w, forcible in blockers if not (forcible and args.force)]
-        if args.dry_run:
-            json.dump({"pane": pane, "session": sid, "command": command, "blockers": [w for w, _ in blockers],
-                       "blocking": blocking}, sys.stdout, ensure_ascii=False, indent=1)
-            print()
-            return
-        if blocking:
-            emit("RESTART_BLOCKED", reasons=json.dumps(blocking, ensure_ascii=False))
-            return
-        rid = uuid.uuid4().hex[:8]
-        st["restart"] = {
-            "id": rid, "phase": "pending", "pane": pane, "session": sid, "name": (herdr.agent_get(pane) or {}).get("name"),
-            "command": command, "at": iso(), "log": log_path, "worker_pid": None,
-            "hold_until": time.time() + RESTART_WATCH_STOP_SEC + RESTART_IDLE_SEC + RESTART_EXIT_SEC + 60,
-        }
-    with open(log_path, "a", encoding="utf-8") as log:
-        # manager が /exit したときに止められないよう、このプロセスの子のままにせずセッションごと切り離す。
-        # このプロセスがすぐ終わるので、worker の親は launchd になる。macOS には setsid コマンドが無い
-        p = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--repo-dir", CFG.repo_root,
-                              "--state-dir", args.state_dir, "restart-worker", rid],
-                             cwd=CFG.repo_root, start_new_session=True, stdin=subprocess.DEVNULL,
-                             stdout=log, stderr=subprocess.STDOUT)
-    with s.txn() as st:
-        if (st.get("restart") or {}).get("id") == rid:
-            st["restart"]["worker_pid"] = p.pid
-    emit("RESTARTING", pane=pane, session=sid, worker=p.pid, log=log_path)
+    def build_command(pane, sid):
+        row = next((r for r in load_rows(args, exclude_title=False) if r["session_id"] == sid), None) if sid else None
+        cwd = (row or {}).get("launch_cwd") or CFG.repo_root
+        mode = (row or {}).get("permission_mode") or (screen.footer_mode(screen.read(pane)) if pane else None)
+        return manager_resume_command(cwd, sid or "<session id>", mode)
 
-
-def restart_log(msg):
-    print(f"{iso()} {msg}", flush=True)
-
-
-def set_restart(s, rid, **kw):
-    with s.txn() as st:
-        r = st.get("restart")
-        if r and r.get("id") == rid:
-            r.update(**kw)
-
-
-def wait_manager_idle(pane, sid):
-    """manager のターンが終わり、idle が続くのを待つ。watch の STOPPED の通知で一度起きるので、1 回の idle では送らない。
-    None か中止の理由を返す。"""
-    deadline = time.time() + RESTART_IDLE_SEC
-    last = None
-    while time.time() < deadline:
-        a = herdr.agent_get(pane) or {}
-        if herdr.session_of(a) != sid:
-            return f"ペインのセッションが替わった（{herdr.session_of(a)}）"
-        cur = (a.get("agent_status"), a.get("state_change_seq"))
-        if cur[0] in ("idle", "done") and cur == last:
-            return None
-        last = cur
-        time.sleep(RESTART_IDLE_POLL_SEC)
-    return f"{RESTART_IDLE_SEC} 秒待っても idle にならない（{last and last[0]}）"
-
-
-def input_box_busy(pane):
-    text, sugg = screen.input_box(pane)
-    return bool(text) and not sugg
-
-
-def abort_restart(s, rec, reason):
-    """/exit を送る前の中止。止めた watch を manager に張り直させる。"""
-    restart_log(f"中止: {reason}")
-    set_restart(s, rec["id"], phase="aborted", detail=reason)
-    if input_box_busy(rec["pane"]):
-        restart_log("入力欄に文字があるので manager へ知らせない")
-        return
-    ok, res = herdr.call("agent", "prompt", rec["pane"],
-                         f"（restart-manager）再起動を中止した: {reason}。sm.py status で状況を見て、監視を張り直す。")
-    restart_log(f"manager へ知らせた: ok={ok}" + ("" if ok else f" {res}"))
+    manager_restart.request(store(args), args.state_dir, __file__, CFG.repo_root, restart_blockers, build_command,
+                            args.force, args.dry_run)
 
 
 def cmd_restart_worker(args):
-    s = store(args)
-    rec = s.load().get("restart") or {}
-    if rec.get("id") != args.id:
-        restart_log(f"再起動の記録が {rec.get('id')} に替わっている。{args.id} は進めない")
-        return
-    pane, sid, rid = rec["pane"], rec["session"], rec["id"]
-    restart_log(f"開始: pane={pane} session={sid}")
-    try:
-        sup_pid = (s.load().get("supervisor") or {}).get("pid")
-        if not util.wait_until(lambda: not supervisor.pid_alive(sup_pid), RESTART_WATCH_STOP_SEC):
-            restart_log(f"watch（pid {sup_pid}）が {RESTART_WATCH_STOP_SEC} 秒で止まらない。そのまま進む")
-        reason = wait_manager_idle(pane, sid)
-        if reason:
-            return abort_restart(s, rec, reason)
-        if input_box_busy(pane):
-            return abort_restart(s, rec, "manager の入力欄に文字がある（ユーザーの打ちかけを消さない）")
-        set_restart(s, rid, phase="exiting")
-        ok, res = herdr.call("agent", "prompt", pane, "/exit")
-        if not ok:
-            return abort_restart(s, rec, f"/exit を送れない: {res}")
-        prompt_re = CFG.get("shell", "prompt_regex")
-        if not util.wait_until(lambda: not (herdr.pane_get(pane) or {}).get("agent")
-                               and screen.at_prompt(pane, prompt_re)[0], RESTART_EXIT_SEC):
-            restart_log("シェルに戻らない")
-            set_restart(s, rid, phase="failed", detail=f"/exit の後 {RESTART_EXIT_SEC} 秒でシェルに戻らない")
-            return
-        set_restart(s, rid, phase="resuming")
-        restart_log(f"再開: {rec['command']}")
-        outcome, detail = launch.run_until_agent(pane, rec["command"], RESTART_RESUME_SEC, prompt_re)
-        if outcome != "agent":
-            restart_log(f"再開に失敗: {outcome} {detail}")
-            set_restart(s, rid, phase="failed", detail=f"再開に失敗（{outcome}）: {one_line(str(detail))[-120:]}")
-            return
-        got, _ = launch.wait_session(pane, detail)
-        if got != sid:
-            restart_log(f"セッション ID が違う: {got}")
-            set_restart(s, rid, phase="failed", detail=f"再開したセッションが {got}（期待 {sid}）")
-            return
-        if rec.get("name"):
-            launch.name_agent(pane, rec["name"], alternatives=False)
-        set_restart(s, rid, phase="done", ended_at=iso())
-        restart_log("完了")
-    # 切り離したプロセスの例外は誰も見ないので、status に出る記録へ残してから落とす
-    except Exception as e:  # noqa: BLE001
-        restart_log(f"例外: {e!r}")
-        set_restart(s, rid, phase="failed", detail=f"例外: {one_line(repr(e))[:120]}")
-        raise
+    manager_restart.run_worker(store(args), args.id, CFG.get("shell", "prompt_regex"), "sm.py status")
 
 
 # ---------------------------------------------------------------- status / ask / queue / unassign
@@ -1153,7 +999,7 @@ def cmd_status(args):
     print(f"session-manager 状況（{local_hm(iso())}・{CFG.slug}）")
     print(supervisor.status_line(st, max(args.stale_sec, 120)))
     if st.get("restart"):
-        print(restart_status_line(st["restart"]))
+        print(manager_restart.status_line(st["restart"]))
     launched = [(sid, l) for sid, l in st["launched"].items() if sid in live]
     pmap = installed = None
     if check_version_enabled() and not herdr_error:

@@ -44,11 +44,11 @@ claude plugin install herdr-dispatch@ymegane-plugins
 
 起動は `herdr pane run` でペインの対話シェルへコマンドを打ち込む。そのため、認証情報を環境に足してから claude を起動するラッパーを `cli` に書ける。Herdr の再起動やセッションの復元は素の `claude --resume` で起こすので、ラッパーが足した環境は消える。`health.require_env` にその環境変数の名前を書くと、消えたセッションを劣化として知らせる。
 
-`launch` と `health` は manager が起こすセッション（review session、復元・起動したセッション）の設定で、manager 自身には使わない。manager 自身の起動コマンドは `session_manager.manager_cli` / `review_manager.manager_cli`（既定 `claude`）で、manager はこれで起動する。manager は認証情報を使わないので、ラッパーを通さない。session-manager は無人で自分を立ち上げ直すため、ラッパーの承認（パスワードマネージャーなど）を待てない。
+`launch` と `health` は manager が起こすセッション（review session、復元・起動したセッション）の設定で、manager 自身には使わない。manager 自身の起動コマンドは `session_manager.manager_cli` / `review_manager.manager_cli`（既定 `claude`）で、manager はこれで起動する。manager は認証情報を使わないので、ラッパーを通さない。どちらの manager も無人で自分を立ち上げ直すため、ラッパーの承認（パスワードマネージャーなど）を待てない。
 
 `health.check_version`（既定 true）は Claude Code の版を見る。動いているプロセスの実行ファイル（`lsof` の txt）の `versions/<版>` と、PATH の `claude` の symlink の先を比べる。違えば、review-manager は空いた枠を `SLOT_OUTDATED` で、session-manager は起こしたセッションのうち idle / done のものを `OUTDATED` で、どちらも manager 自身を `MANAGER_OUTDATED` で知らせる。ネイティブ版の配置（`~/.local/share/claude/versions/<版>`）でないと版を読めず、何も知らせない。
 
-manager 自身の `MANAGER_OUTDATED` の扱いは 2 つの manager で異なる。review-manager は `/exit` から `<manager_cli> --resume` までの手順をユーザーへ渡す。session-manager は `sm.py restart-manager` で自分を立ち上げ直す。`restart-manager` は、動いている restore / start も `working` の割り当ても無いことを確かめてから worker を切り離して起動する（`--force` で越えられる）。worker は watch を止め、manager が idle になってから `/exit` を送る。シェルに戻ったら `<manager_cli> --resume <session id> '/herdr-dispatch:session-manager restart'` を打ち、同じセッション ID で戻ったことを確かめる。経過は `sm.py status` と状態ディレクトリの `restart.log` に残る。
+manager 自身の `MANAGER_OUTDATED` を受けた manager は、どちらも `restart-manager`（`sm.py` / `rm.py`）で自分を立ち上げ直す。`restart-manager` は、次を確かめてから worker を切り離して起動する（`--force` で越えられる）。session-manager は、動いている restore / start も `working` の割り当ても無いこと。review-manager は、動いている `handoff` も `working` の割り当て中の枠（「残す」指定の枠は除く）も無いこと。進行中の再起動があれば `--force` でも越えられない。worker は watch を止め、manager が idle になってから `/exit` を送る。シェルに戻ったら `<manager_cli> --resume <session id> '/herdr-dispatch:<session-manager または review-manager> restart'` を打ち、同じセッション ID で戻ったことを確かめる。経過は `status` と状態ディレクトリの `restart.log` に残る。再起動中、watch は `STOPPED reason=restart` を出して止まり、review-manager の `handoff` / `start` / `restart` は何も送らない（`handoff` は待ち行列に積む）。
 
 ### 依頼文
 

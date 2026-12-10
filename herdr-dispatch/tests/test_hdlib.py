@@ -9,7 +9,7 @@ from unittest import mock
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
-from hdlib import config, procs, screen, state, supervisor, util  # noqa: E402
+from hdlib import config, manager_restart, procs, screen, state, supervisor, util  # noqa: E402
 
 SEP = "─" * 20
 DIM = "\x1b[2m"
@@ -288,6 +288,32 @@ class TruncatedOutputTest(unittest.TestCase):
         with mock.patch.object(supervisor.subprocess, "run", run), mock.patch("os.kill") as kill:
             supervisor.take_over({"supervisor": {"pid": os.getpid() + 1}}, ["rm.py", " watch"])
         kill.assert_called_once()
+
+
+class ManagerRestartTest(unittest.TestCase):
+    def test_resume_command_names_skill_and_restart_argument(self):
+        for skill in ("session-manager", "review-manager"):
+            self.assertEqual(manager_restart.resume_command("claude", skill, "/repo", "sid-1", None),
+                             f"cd /repo && claude --resume sid-1 '/herdr-dispatch:{skill} restart'")
+
+    def test_restart_command_runs_the_given_script(self):
+        self.assertEqual(manager_restart.restart_command("/p/rm.py"), "python3 /p/rm.py restart-manager")
+
+    def test_is_active_needs_hold_phase_live_deadline_and_live_worker(self):
+        st = {"restart": {"phase": "pending", "hold_until": manager_restart.time.time() + 60, "worker_pid": 1}}
+        with mock.patch.object(supervisor, "pid_alive", lambda pid: True):
+            self.assertTrue(manager_restart.is_active(st))
+            st["restart"]["phase"] = "resuming"
+            self.assertFalse(manager_restart.is_active(st))
+            st["restart"].update(phase="exiting", hold_until=manager_restart.time.time() - 1)
+            self.assertFalse(manager_restart.is_active(st))
+        st["restart"].update(hold_until=manager_restart.time.time() + 60)
+        with mock.patch.object(supervisor, "pid_alive", lambda pid: False):
+            self.assertFalse(manager_restart.is_active(st))
+
+    def test_common_blockers_are_not_forcible(self):
+        self.assertEqual(manager_restart.common_blockers({}, None, None),
+                         [("manager のペインかセッション ID を Herdr から引けない", False)])
 
 
 if __name__ == "__main__":

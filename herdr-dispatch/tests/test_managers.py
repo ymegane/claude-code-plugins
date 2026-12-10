@@ -428,11 +428,18 @@ class SessionOutdatedTest(unittest.TestCase):
 class ManagerCliTest(unittest.TestCase):
     """manager 自身の再起動の手順は manager_cli を使い、子セッション用の launch.cli（ラッパー）を使わない。"""
 
-    def test_restart_hint_uses_manager_cli(self):
+    def test_resume_command_uses_manager_cli(self):
         rm.CFG = make_cfg({"launch": {"cli": "claude-dev"}})
-        self.assertEqual(rm.manager_restart_hint("sid-1"), "/exit → claude --resume sid-1")
+        self.assertEqual(rm.manager_resume_command("/repo", "sid-1", "auto"),
+                         "cd /repo && claude --resume sid-1 --permission-mode auto "
+                         "'/herdr-dispatch:review-manager restart'")
         rm.CFG = make_cfg({"launch": {"cli": "claude-dev"}, "review_manager": {"manager_cli": "claude-x"}})
-        self.assertEqual(rm.manager_restart_hint("sid-1"), "/exit → claude-x --resume sid-1")
+        self.assertTrue(rm.manager_resume_command("/repo", "sid-1", None).startswith("cd /repo && claude-x --resume sid-1"))
+
+    def test_outdated_event_carries_restart_manager_command(self):
+        rm.CFG = make_cfg()
+        line = rm.manager_restart_command("sid-1")
+        self.assertTrue(line.startswith("python3 ") and line.endswith("rm.py restart-manager"))
 
 
 MANAGER_SID = "sid-manager-1"
@@ -613,6 +620,175 @@ class RestartWorkerTest(unittest.TestCase):
         pane = FakeManagerPane()
         r, _ = self.run_worker(pane)
         self.assertEqual((r["phase"], pane.prompts), ("pending", []))
+
+
+class ReviewManagerRestartTest(unittest.TestCase):
+    """review-manager 自身の再起動。session-manager と worker を共有し、blockers と止める経路だけが違う。"""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        sm.CFG = rm.CFG = make_cfg()
+        self.args = types.SimpleNamespace(state_dir=self.dir.name, force=False, dry_run=False)
+        self.slots = [{"k": "1", "status": "idle"}, {"k": "2", "status": "working"}]
+        self.patches = [
+            mock.patch.dict(os.environ, {"HERDR_ENV": "1", "HERDR_PANE_ID": "pM"}),
+            mock.patch("time.sleep", lambda s: None),
+            mock.patch.object(rm, "discover_slots", lambda: self.slots),
+            mock.patch.object(rm.screen, "read", lambda pane: ""),
+            mock.patch.object(rm.screen, "footer_mode", lambda text: "auto"),
+            mock.patch.object(herdr, "agent_get", lambda target: {"name": "review-manager"}),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.dir.cleanup()
+
+    def run_cmd(self, f, args):
+        out = io.StringIO()
+        live = {MANAGER_SID: {"pane_id": "pM", "agent_status": "working"}}
+        with mock.patch.object(herdr, "live_sessions", lambda: live), contextlib.redirect_stdout(out):
+            f(args)
+        return out.getvalue().strip()
+
+    def assign(self, k, kept=False):
+        with rm.store(self.args).txn() as st:
+            st["assignments"][k] = {"pr": 10 + int(k), "kind": "review", "phase": "working"}
+            if kept:
+                st["kept"][k] = "ユーザーの指定"
+
+    def start_restart(self, **kw):
+        with rm.store(self.args).txn() as st:
+            st["restart"] = {"id": "r1", "phase": "pending", "hold_until": rm.time.time() + 600,
+                             "worker_pid": os.getpid(), **kw}
+
+    def test_blockers(self):
+        self.assign("1")
+        self.assign("2")
+        got = rm.restart_blockers(rm.store(self.args).load(), {}, "pM", MANAGER_SID)
+        self.assertEqual([(w.split(":")[0], forcible) for w, forcible in got], [("割り当て中の枠が working", True)])
+        self.assertEqual(rm.restart_blockers({"assignments": {}, "kept": {}}, {}, None, None),
+                         [("manager のペインかセッション ID を Herdr から引けない", False)])
+
+    def test_kept_slot_is_not_a_blocker(self):
+        self.assign("2", kept=True)
+        self.assertEqual(rm.restart_blockers(rm.store(self.args).load(), {}, "pM", MANAGER_SID), [])
+
+    def test_running_handoff_is_forcible_blocker_and_dead_one_is_ignored(self):
+        st = {"assignments": {}, "kept": {}, "handoff": {"slot": "1", "pr": 7, "pid": 99}}
+        with mock.patch.object(rm.supervisor, "pid_alive", lambda pid: True):
+            got = rm.restart_blockers(st, {}, "pM", MANAGER_SID)
+        self.assertEqual([(w.split(":")[0], forcible) for w, forcible in got], [("handoff が動いている", True)])
+        with mock.patch.object(rm.supervisor, "pid_alive", lambda pid: False):
+            self.assertEqual(rm.restart_blockers(st, {}, "pM", MANAGER_SID), [])
+
+    def test_restart_in_progress_cannot_be_forced(self):
+        st = {"assignments": {}, "kept": {}, "restart": {"phase": "exiting", "hold_until": rm.time.time() + 60,
+                                                         "worker_pid": 1}}
+        with mock.patch.object(rm.supervisor, "pid_alive", lambda pid: True):
+            self.assertEqual(rm.restart_blockers(st, {}, "pM", MANAGER_SID), [("再起動が進行中（exiting）", False)])
+
+    def test_dry_run_reports_without_touching_state(self):
+        self.assign("2")
+        self.args.dry_run = True
+        out = self.run_cmd(rm.cmd_restart_manager, self.args)
+        self.assertIn("claude --resume sid-manager-1 --permission-mode auto", out)
+        self.assertIn("review-manager restart", out)
+        self.assertNotIn("restart", rm.store(self.args).load())
+
+    def test_blocked_then_forced(self):
+        self.assign("2")
+        popen = mock.MagicMock(return_value=types.SimpleNamespace(pid=4242))
+        with mock.patch.object(rm.manager_restart.subprocess, "Popen", popen):
+            out = self.run_cmd(rm.cmd_restart_manager, self.args)
+            self.assertTrue(out.startswith("RESTART_BLOCKED"), out)
+            popen.assert_not_called()
+            self.args.force = True
+            out = self.run_cmd(rm.cmd_restart_manager, self.args)
+        self.assertTrue(out.startswith("RESTARTING pane=pM"), out)
+        self.assertEqual(popen.call_args[0][0][-2], "restart-worker")
+        self.assertTrue(popen.call_args[1]["start_new_session"])
+        r = rm.store(self.args).load()["restart"]
+        self.assertEqual((r["phase"], r["worker_pid"], r["session"], r["name"]),
+                         ("pending", 4242, MANAGER_SID, "review-manager"))
+        self.assertTrue(r["command"].startswith("cd /repo && claude --resume"))
+
+    def test_watch_stops_with_reason_restart_before_consuming_events(self):
+        self.assign("1")
+        self.start_restart()
+        args = types.SimpleNamespace(state_dir=self.dir.name, reset=False, interval=300, slot_interval=0,
+                                     health_interval=60, max_watch_errors=3)
+        check_slots = mock.MagicMock(return_value=["SLOT_SETTLED k=1"])
+        with mock.patch.object(rm.supervisor, "install_sigterm"), mock.patch.object(rm, "check_slots", check_slots):
+            self.assertEqual(self.run_cmd(rm.cmd_watch, args), "STOPPED reason=restart")
+        check_slots.assert_not_called()
+
+    def test_handoff_is_refused_and_queued_while_restarting(self):
+        self.start_restart()
+        out = io.StringIO()
+        with rm.store(self.args).txn() as st, contextlib.redirect_stdout(out):
+            self.assertTrue(rm.refuse_while_restarting(st, "handoff #5", 5, "re-review"))
+            self.assertEqual([(q["pr"], q["kind"]) for q in st["queue"]], [(5, "re-review")])
+        self.assertTrue(out.getvalue().startswith("RESTARTING refused=handoff #5 queued=W"), out.getvalue())
+        self.assertFalse(rm.refuse_while_restarting({"restart": {"phase": "done"}}, "handoff #5"))
+
+    def test_handoff_marker_is_set_during_delivery_and_cleared_even_on_failure(self):
+        seen = {}
+
+        def deliver(args, s, k, n, kind, head, report):
+            seen.update(rm.store(self.args).load()["handoff"])
+            raise SystemExit(1)
+
+        args = types.SimpleNamespace(state_dir=self.dir.name, pr=5, slot="1", kind="review", report=None, note=None,
+                                     no_clear=False, force=False, allow_untrusted=False, dry_run=False)
+        slot = {"k": "1", "agent": "claude", "status": "idle", "session": "s", "pane_id": "p1"}
+        with mock.patch.object(rm, "slot_by_k", lambda k: slot), mock.patch.object(rm, "slot_health", lambda s: []), \
+                mock.patch.object(rm, "dedicated_sessions", lambda n: []), \
+                mock.patch.object(rm, "pr_target", lambda n: {"action": "review", "head_sha": "abcdef0123"}), \
+                mock.patch.object(rm, "untrusted_reason", lambda t: None), mock.patch.object(rm, "viewer", lambda: "me"), \
+                mock.patch.object(rm.gh, "gh_json", lambda *a, **k: {"reviewRequests": [{"login": "me"}]}), \
+                mock.patch.object(rm, "deliver_handoff", deliver):
+            with self.assertRaises(SystemExit):
+                rm.cmd_handoff(args)
+        self.assertEqual((seen["slot"], seen["pr"], seen["pid"]), ("1", 5, os.getpid()))
+        self.assertNotIn("handoff", rm.store(self.args).load())
+
+    def test_status_shows_restart_line(self):
+        self.slots = []
+        with rm.store(self.args).txn() as st:
+            st["restart"] = {"id": "r1", "phase": "failed", "at": rm.iso(), "detail": "シェルに戻らない",
+                             "log": "/x/restart.log"}
+        args = types.SimpleNamespace(state_dir=self.dir.name, json=False)
+        with mock.patch.object(rm, "lock_info", lambda: None), mock.patch.object(rm, "lock_cfg", lambda: None), \
+                mock.patch.object(rm, "status_extra_lines", lambda: ("", [])), \
+                mock.patch.object(rm.procs, "claude_procs_by_pane", lambda: {}), \
+                mock.patch.object(rm.procs, "installed_claude_version", lambda: None):
+            out = self.run_cmd(rm.cmd_status, args)
+        self.assertIn("manager の再起動: failed", out)
+        self.assertIn("シェルに戻らない", out)
+
+    def run_worker(self, pane):
+        with mock.patch.object(herdr, "call", pane.call), mock.patch.object(herdr, "agent_get", pane.agent_get), \
+                mock.patch("hdlib.screen.at_prompt", pane.at_prompt), mock.patch("hdlib.screen.input_box", pane.input_box), \
+                mock.patch.object(rm.supervisor, "pid_alive", lambda pid: False), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rm.cmd_restart_worker(types.SimpleNamespace(state_dir=self.dir.name, id="r1"))
+        return rm.store(self.args).load()["restart"]
+
+    def test_worker_resumes_same_session(self):
+        self.start_restart(pane="pM", session=MANAGER_SID, name="review-manager", command="cd /repo && claude --resume x")
+        pane = FakeManagerPane()
+        self.assertEqual(self.run_worker(pane)["phase"], "done")
+        self.assertEqual((pane.prompts, pane.runs, pane.renamed),
+                         (["/exit"], ["cd /repo && claude --resume x"], ["review-manager"]))
+
+    def test_worker_abort_message_points_to_rm_status(self):
+        self.start_restart(pane="pM", session="other-session", command="x")
+        pane = FakeManagerPane()
+        self.assertEqual(self.run_worker(pane)["phase"], "aborted")
+        self.assertIn("rm.py status", pane.prompts[0])
 
 
 if __name__ == "__main__":

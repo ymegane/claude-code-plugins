@@ -1,7 +1,7 @@
 ---
 name: review-manager
 description: 自分がレビュアーとして依頼された他者の PR を監視し、Herdr 上の review session（review-1, review-2 …）へレビューを振り分ける。設定で有効にすれば dependabot の PR も手すきのときに回す。自分の PR のセルフレビュー、受けた指摘への対応には使わない。「review-manager を起動」「受けたレビュー依頼を review session に回して」「レビューマネージャー」と言われたときに使う。Herdr のペイン内でだけ動く。
-argument-hint: "[review session の枠の数（既定は設定の slots.count）]"
+argument-hint: "[review session の枠の数（既定は設定の slots.count）] [restart]"
 ---
 
 # review-manager
@@ -48,6 +48,8 @@ review session は枠（ペイン）ごとに 1 つ立ち上げて常駐させ�
 
 ## 起動手順
 
+引数に `restart` が付いているときは `restart-manager` で立ち上げ直した直後なので、`RM status` の「manager の再起動」の行で結果を確かめる。待ち行列に理由「manager の再起動中」の PR があれば、空き枠に `RM handoff` する。手順 2 の監視は `--reset` を付けずに張る（既出の記録を消すと、対応済みの依頼をまた通知する）。手順 3 の報告に再起動の結果を添える。
+
 ### 1. 枠を揃える
 
 `herdr pane list` で枠の label のペインを数える。引数の数（既定 `slots.count`）に足りなければ、ユーザーが開いておいた空きシェルのペイン（`agent` が無いもの）に label を付ける。空きペインも無ければ分割して足す。
@@ -67,7 +69,7 @@ Bash(run_in_background: true, dangerouslyDisableSandbox: true):
 python3 -u <ベースディレクトリ>/../../scripts/rm.py watch --interval 300 2>&1
 ```
 
-新しい監視は前の監視を止めて引き継ぐ。manager の初回起動だけ `--reset` を付ける（前回の既出記録が残っていると、まだレビューが要る PR を通知しないため）。Monitor は使わない（最長 30 分で切れ、張り直しのターンが履歴に積まれるため）。監視は 1 行でも出したら終了するので、何も無い間は通知が来ない。終了の通知を受けたら出力を読み、各行を下表で処理し、`--reset` を外して同じコマンドで張り直す。
+新しい監視は前の監視を止めて引き継ぐ。manager の初回起動だけ `--reset` を付ける（前回の既出記録が残っていると、まだレビューが要る PR を通知しないため）。引数に `restart` が付いているときは付けない。Monitor は使わない（最長 30 分で切れ、張り直しのターンが履歴に積まれるため）。監視は 1 行でも出したら終了するので、何も無い間は通知が来ない。終了の通知を受けたら出力を読み、各行を下表で処理し、`--reset` を外して同じコマンドで張り直す。
 
 | 行 | 意味と対応 |
 |---|---|
@@ -77,7 +79,9 @@ python3 -u <ベースディレクトリ>/../../scripts/rm.py watch --interval 30
 | `SLOT_SETTLED k=K #N kind=… status=… action=…` | 割り当て中の枠が落ち着いた。「完了と停止の検知」へ |
 | `SLOT_DEGRADED k=K 理由` | 枠の劣化。ユーザーへ伝え、作業中でなければ `RM restart K` を提案する |
 | `SLOT_OUTDATED k=K running=… installed=…` | 空いた枠の Claude Code がインストール済みより古い。notes が許していれば `RM restart K`（`approval_hint` があれば先に知らせる）、無ければ提案する |
-| `MANAGER_OUTDATED running=… installed=… restart="…"` | manager 自身の Claude Code が古い。`RM status` も「⚠ manager 自身が古い版」と出す。manager は自分を立ち上げ直さない（`/exit` から戻るまで監視を張る者がいない）。`restart` の手順を添えてユーザーへ伝え、手の空いたときに打ってもらう。戻ったら `RM status` で状況を取り戻し、監視を張り直す |
+| `MANAGER_OUTDATED running=… installed=… restart="…"` | manager 自身の Claude Code が古い。`RM status` も「⚠ manager 自身が古い版」と出す。同じ出力に他のイベントがあれば先に処理し、その後「manager 自身の再起動」で `restart-manager` を実行する。`RESTARTING` ならターンをすぐ終える（監視は張り直さない）。`RESTART_BLOCKED` なら理由を伝えて監視を張り直す |
+| `STOPPED reason=restart` | `restart-manager` の worker が再起動のために止めた。張り直さず、何もせずにターンを終える（worker は manager が idle になってから `/exit` を送る） |
+| `RESTARTING refused=… queued=W…` | `handoff` / `start` / `restart` を再起動中に打った。何も送っていない。handoff なら待ち行列に積んであり、再起動から戻った manager が出し直す |
 | `LOCK_LOST started_at=…` | 割り当て中にロックが切れたか他者に取られた。ユーザーへ伝え、review session の投稿を止めるか判断を仰ぐ |
 | `WATCH_ERROR herdr_unreachable …` | Herdr に届かない。届かない間、監視は枠の判定を止めている。3 回続くと終了して届く。sandbox の中で張っていれば外で張り直し、それ以外はユーザーへ報告する |
 | `TARGET_ERROR` / `WATCH_ERROR`（上記以外） | 判定・取得の失敗（WATCH_ERROR は 3 回続いたときだけ終了して届く）。ユーザーへ報告する |
@@ -126,6 +130,28 @@ RM handoff N --slot K [--kind <kinds のキー>] [--note "追加の注記"] [--d
 | `action=-`（`check_target` が偽の kind） | 報告か質問 | 報告して、判断事項を `RM ask add`。ユーザーが終わりと言うまで割り当てを保持する |
 
 ユーザーが approve した・終わりと言ったら `RM unassign K` と、その PR の `ask done`。`agent_status` は画面より遅れて変わることがあるので、`blocked` でも画面が進んでいれば次のイベントを待つ。
+
+## manager 自身の再起動（`RM restart-manager`）
+
+`MANAGER_OUTDATED` を受けたとき、またはユーザーに頼まれたときに、manager 自身を立ち上げ直す。`restart-manager` は次を確かめてから、manager から切り離した worker を起動し、`RESTARTING` を返してすぐ終わる。
+
+- 動いている `handoff` が無い
+- 割り当て中の枠（「残す」指定の枠は除く）に `working` のものが無い
+- 進行中の再起動が無い
+
+worker は watch を止め、manager が idle になるのを待ってから manager のペインへ `/exit` を送る。シェルに戻ったら `manager_cli --resume <manager の session id> '/<プラグイン名>:review-manager restart'` を打つ。戻った manager は引数 `restart` で起動手順を進める。
+
+1. sandbox の外で、フォアグラウンドで実行する
+
+   ```
+   Bash(dangerouslyDisableSandbox: true):
+   python3 <ベースディレクトリ>/../../scripts/rm.py restart-manager
+   ```
+
+2. `RESTARTING` が返ったら、「再起動する」とだけチャットで伝えて**すぐにターンを終える**。ほかのツールを呼ばない。この後 `STOPPED reason=restart` の通知で一度起きるが、何もせずにターンを終える
+3. `RESTART_BLOCKED reasons=[…]` が返ったら、理由をチャットで伝えて監視を張り直す。理由が `handoff` の動作中か `working` の枠なら、`SLOT_SETTLED` を処理した後に `RM status` を見て、「manager 自身が古い版」の行が残っていればもう一度実行する。`--force` はユーザーが明示したときだけ付ける
+
+再起動中は `handoff` / `start` / `restart` が何も送らず `RESTARTING` で止まる（`handoff` は待ち行列に積む）。worker の経過は `RM status` の「manager の再起動」の行と、そこに出るログに残る。worker が `/exit` の前に中止したとき（manager が 10 分 idle にならない、入力欄にユーザーの打ちかけがある、など）は、入力欄が空なら manager へ「再起動を中止した」と送る。それを受けたら `RM status` を見て監視を張り直す。
 
 ## やらないこと
 
